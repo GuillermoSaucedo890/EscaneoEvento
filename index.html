@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Arial, sans-serif; background:#111; color:#fff; }
+  header { padding:12px 16px; display:flex; justify-content:space-between; align-items:center; background:#1c1c1c; }
+  header b { font-size:16px; }
+  #contador { font-size:14px; color:#9ad; }
+  main { padding:12px; max-width:480px; margin:auto; }
+  #login { text-align:center; padding-top:60px; }
+  input { width:100%; padding:14px; font-size:18px; border-radius:8px; border:0; margin:8px 0; }
+  button { width:100%; padding:14px; font-size:17px; border:0; border-radius:8px; background:#2b7cff; color:#fff; }
+  #lector { width:100%; border-radius:10px; overflow:hidden; background:#000; min-height:260px; }
+  #resultado { margin-top:12px; padding:18px; border-radius:10px; text-align:center; font-size:20px; display:none; }
+  #resultado small { display:block; font-size:15px; margin-top:6px; opacity:.9; }
+  .ok { background:#1b8a3a; } .dup { background:#c98a00; } .err { background:#b3261e; }
+  details { margin-top:16px; color:#bbb; }
+  #app { display:none; }
+  button.sec { background:#444; margin-top:8px; }
+  #camaraFalla { display:none; margin-top:12px; }
+</style>
+</head>
+<body>
+<header><b>Control de asistencia</b><span id="contador"></span></header>
+<main>
+  <div id="login">
+    <p>PIN del staff</p>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN">
+    <button id="entrar">Entrar</button>
+  </div>
+
+  <div id="app">
+    <div id="lector"></div>
+    <div id="resultado"></div>
+    <div id="camaraFalla">
+      <button id="reintentar">Reintentar cámara</button>
+      <button id="foto" class="sec">📷 Escanear con foto (sin permiso de cámara)</button>
+      <input id="archivo" type="file" accept="image/*" capture="environment" hidden>
+    </div>
+    <div id="tmp" style="display:none"></div>
+    <details open>
+      <summary>Código manual / lector USB</summary>
+      <input id="manual" placeholder="EV-xxxxxxxxxxxxxxxx" autocapitalize="off">
+      <button id="manualBtn">Registrar</button>
+    </details>
+  </div>
+</main>
+
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+  // Pega aquí la URL de tu implementación de Apps Script (termina en /exec)
+  const API_URL = 'PEGA_AQUI_LA_URL_EXEC';
+
+  let pin = '';
+  let ocupado = false;
+  let scanner = null;
+
+  const $ = id => document.getElementById(id);
+
+  function guardarPin(v) { try { sessionStorage.setItem('pin', v); } catch (e) {} }
+  function leerPin() { try { return sessionStorage.getItem('pin') || ''; } catch (e) { return ''; } }
+
+  $('entrar').onclick = () => {
+    pin = $('pin').value.trim();
+    if (!pin) return;
+    guardarPin(pin);
+    $('login').style.display = 'none';
+    $('app').style.display = 'block';
+    iniciarCamara();
+  };
+  $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') $('entrar').click(); });
+
+  if (leerPin()) { $('pin').value = leerPin(); }
+
+  function iniciarCamara() {
+    $('lector').innerHTML = '';
+    $('camaraFalla').style.display = 'none';
+    scanner = new Html5Qrcode('lector');
+    scanner.start(
+      { facingMode: 'environment' },
+      {
+        fps: 15,
+        qrbox: (w, h) => { const l = Math.floor(Math.min(w, h) * 0.8); return { width: l, height: l }; },
+        videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+        formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE]
+      },
+      texto => procesar(texto),
+      () => {}
+    ).catch(err => {
+      const denegado = /NotAllowed|Permission/i.test(String(err));
+      mostrar('err', 'No se pudo abrir la cámara',
+        denegado
+          ? 'Permiso denegado. Toca el candado junto a la dirección → Permisos → Cámara → Permitir, y pulsa Reintentar. ' +
+            'Si abriste el enlace desde WhatsApp/Instagram/Gmail, ábrelo en Chrome o Safari. ' +
+            'En el celular revisa también Ajustes → Apps → tu navegador → Permisos → Cámara.'
+          : 'Usa Reintentar, escanear con foto o el ingreso manual. (' + err + ')');
+      $('camaraFalla').style.display = 'block';
+    });
+  }
+
+  $('reintentar').onclick = () => iniciarCamara();
+  $('foto').onclick = () => $('archivo').click();
+  $('archivo').onchange = async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      const texto = await new Html5Qrcode('tmp').scanFile(f, false);
+      ocupado = false; procesar(texto);
+    } catch (err) {
+      mostrar('err', 'No se pudo leer el QR', 'Acércate para que el QR llene la foto y con buena luz.');
+    }
+    e.target.value = '';
+  };
+
+  function procesar(texto, intento) {
+    intento = intento || 0;
+    if (ocupado) return;
+    ocupado = true;
+    fetch(API_URL, { method: 'POST', body: JSON.stringify({ token: texto, pin: pin }) })
+      .then(r => r.json())
+      .then(r => manejar(r, texto, intento))
+      .catch(e => {
+        if (intento < 2) { ocupado = false; return procesar(texto, intento + 1); }
+        mostrar('err', 'Error de conexión', String(e && e.message || e));
+        setTimeout(() => { ocupado = false; }, 2000);
+      });
+  }
+
+  function manejar(r, texto, intento) {
+    if (r.estado === 'ocupado' && intento < 3) {
+      mostrar('dup', 'Procesando…', 'Hay muchos escaneos a la vez');
+      ocupado = false; return procesar(texto, intento + 1);
+    }
+    if (r.estado === 'pin') {
+      mostrar('err', 'PIN incorrecto', 'Recarga la página e inténtalo de nuevo');
+      try { sessionStorage.removeItem('pin'); } catch (e) {}
+    } else if (r.ok) {
+      mostrar('ok', '✔ ' + (r.nombre || 'Registrado'), 'Asistencia registrada · ' + r.hora);
+      avisar(true);
+    } else if (r.estado === 'duplicado') {
+      mostrar('dup', '⚠ ' + (r.nombre || 'Ya registrado'), r.mensaje);
+      avisar(false);
+    } else {
+      mostrar('err', '✖ ' + r.mensaje, '');
+      avisar(false);
+    }
+    if (r.total !== undefined) $('contador').textContent = r.presentes + ' / ' + r.total;
+    setTimeout(() => { ocupado = false; }, 2000);
+  }
+
+  $('manualBtn').onclick = () => {
+    const v = $('manual').value.trim();
+    if (v) { ocupado = false; procesar(v); $('manual').value = ''; $('manual').focus(); }
+  };
+
+  $('manual').addEventListener('keydown', e => { if (e.key === 'Enter') $('manualBtn').click(); });
+
+  function mostrar(clase, titulo, detalle) {
+    const el = $('resultado');
+    el.className = clase;
+    el.style.display = 'block';
+    el.innerHTML = '';
+    const t = document.createElement('div'); t.textContent = titulo; el.appendChild(t);
+    if (detalle) { const s = document.createElement('small'); s.textContent = detalle; el.appendChild(s); }
+  }
+
+  function avisar(bien) {
+    try { navigator.vibrate && navigator.vibrate(bien ? 120 : [120, 80, 120]); } catch (e) {}
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const o = ctx.createOscillator(); o.connect(ctx.destination);
+      o.frequency.value = bien ? 880 : 300; o.start(); o.stop(ctx.currentTime + 0.15);
+    } catch (e) {}
+  }
+</script>
+</body>
+</html>
